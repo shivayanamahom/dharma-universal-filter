@@ -86,6 +86,15 @@ return new class implements ServiceProviderInterface {
 			 */
 			private function ensureTables(): void
 			{
+				$indexerFile = JPATH_LIBRARIES . '/dharma_universal_filter/src/Indexer.php';
+				if (is_file($indexerFile))
+				{
+					require_once $indexerFile;
+					(new \Dharma\UniversalFilter\Indexer())->ensureTables();
+
+					return;
+				}
+
 				$file = JPATH_LIBRARIES . '/dharma_universal_filter/sql/install.mysql.utf8.sql';
 				if (!is_file($file))
 				{

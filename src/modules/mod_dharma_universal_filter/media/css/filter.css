@@ -702,3 +702,14 @@
 .duf-vchecklist.is-expanded .duf-vchecklist__chevron {
 	transform: rotate(225deg) translate(-1px, -1px);
 }
+
+
+.duf-filter-toggle__badge[hidden],
+.duf-vchecklist__toggle[hidden] {
+	display: none;
+}
+
+#RadicalMart [radicalmart-ajax="loading"],
+#RadicalMart [data-radicalmart-ajax="loading"] {
+	pointer-events: none;
+}

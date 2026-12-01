@@ -13,6 +13,7 @@ namespace Joomla\Module\DharmaUniversalFilter\Site\Helper;
 
 \defined('_JEXEC') or die;
 
+use Dharma\UniversalFilter\Indexer;
 use Joomla\CMS\Cache\CacheControllerFactoryInterface;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\Form;
@@ -21,9 +22,11 @@ use Joomla\CMS\Router\Route;
 use Joomla\Component\RadicalMart\Administrator\Helper\ParamsHelper;
 use Joomla\Component\RadicalMart\Administrator\Helper\PriceHelper;
 use Joomla\Component\RadicalMart\Site\Helper\RouteHelper;
+use Joomla\Component\RadicalMart\Site\Model\CategoryModel;
 use Joomla\Component\RadicalMart\Site\Model\ProductsModel;
 use Joomla\Database\DatabaseInterface;
 use Joomla\Database\ParameterType;
+use Joomla\Database\QueryInterface;
 use Joomla\Registry\Registry;
 
 class DharmaUniversalFilterHelper
@@ -73,41 +76,8 @@ class DharmaUniversalFilterHelper
 	 */
 	protected ?array $_currentFilters = null;
 
-	/**
-	 * Indexed product ids by category.
-	 *
-	 * @var  array|null
-	 *
-	 * @since  0.1.0
-	 */
-	protected ?array $_indexedCategoryItemIds = null;
-
-	/**
-	 * Indexed product ids by field values.
-	 *
-	 * @var  array|null
-	 *
-	 * @since  0.1.0
-	 */
-	protected ?array $_indexedFieldItemIds = null;
-
-	/**
-	 * Indexed product ids by price range.
-	 *
-	 * @var  array|null
-	 *
-	 * @since  0.1.0
-	 */
-	protected ?array $_indexedPriceItemIds = null;
-
-	/**
-	 * Whether category has task index rows.
-	 *
-	 * @var  array|null
-	 *
-	 * @since  0.1.0
-	 */
-	protected ?array $_hasFilterIndexRows = null;
+	private ?array $filterableFields = null;
+	private bool $cacheEnabled = false;
 
 	/**
 	 * Method to get correct category id.
@@ -164,7 +134,7 @@ class DharmaUniversalFilterHelper
 			$link = RouteHelper::getCategoryViewRoute($this->getCategoryId($params));
 		}
 
-		return Route::link('site', $link);
+		return Route::link('site', $link, false);
 	}
 
 	/**
@@ -185,7 +155,7 @@ class DharmaUniversalFilterHelper
 			$pk = 1;
 		}
 		$cascadeKey = ($params && (int) $params->get('cascade', 1) === 1) ? md5(json_encode($this->getCurrentFilters())) : '';
-		$formKey = $pk . ':' . ($params ? (string) $params->get('empty_options_mode', 'hide') : 'hide') . ':' . $cascadeKey;
+		$formKey = $pk . ':' . md5($params?->toString() ?? '') . ':' . $cascadeKey;
 		if ($this->_form === null)
 		{
 			$this->_form = [];
@@ -197,7 +167,11 @@ class DharmaUniversalFilterHelper
 
 			Form::addFormPath(JPATH_ROOT . '/components/com_radicalmart/forms');
 
-			$form             = $model->getFilterForm();
+			$sourceForm = $model->getFilterForm();
+			$form = new Form($sourceForm->getName(), ['control' => $sourceForm->getFormControl()]);
+			$form->load($sourceForm->getXml()->asXML());
+			$form->bind($sourceForm->getData());
+			$this->cacheEnabled = (bool) $params?->get('cache', 0);
 			$this->prepareAvailableFilterForm($form, $pk, $params);
 			$this->_form[$formKey] = $this->hasFormFields($form) ? $form : false;
 
@@ -250,7 +224,7 @@ class DharmaUniversalFilterHelper
 		$hasCurrentFilters = count($currentFilters) > 0;
 		$optionsEmptyMode = ($pk <= 1 && !$hasCurrentFilters) ? 'hide' : $emptyMode;
 
-		if ($available['count'] === 0)
+		if ($available['count'] === 0 && !$hasCurrentFilters)
 		{
 			foreach ($form->getFieldsets() as $key => $fieldset)
 			{
@@ -283,25 +257,21 @@ class DharmaUniversalFilterHelper
 			]))->toString(), 'filter');
 		}
 
-		if ($showOptionCounts)
+		if ($showOptionCounts || $emptyMode !== 'show')
 		{
 			foreach (['categories', 'manufacturers', 'badges'] as $fieldName)
 			{
 				$fieldAvailable = $hasCurrentFilters
 					? $this->getAvailableFilterData($pk, $this->getFiltersWithoutField($currentFilters, $fieldName), false)
 					: $available;
-				$this->applyOptionCounts($form, $fieldName, 'filter', $fieldAvailable['categories']);
-			}
-		}
-
-		if ($emptyMode !== 'show')
-		{
-			foreach (['categories', 'manufacturers', 'badges'] as $fieldName)
-			{
-				$fieldAvailable = $hasCurrentFilters
-					? $this->getAvailableFilterData($pk, $this->getFiltersWithoutField($currentFilters, $fieldName), false)
-					: $available;
-				$this->filterFormOptions($form, $fieldName, 'filter', $fieldAvailable['categories'], $optionsEmptyMode);
+				if ($showOptionCounts)
+				{
+					$this->applyOptionCounts($form, $fieldName, 'filter', $fieldAvailable['categories']);
+				}
+				if ($emptyMode !== 'show')
+				{
+					$this->filterFormOptions($form, $fieldName, 'filter', $fieldAvailable['categories'], $optionsEmptyMode);
+				}
 			}
 		}
 
@@ -314,6 +284,12 @@ class DharmaUniversalFilterHelper
 					continue;
 				}
 
+				$fieldXml = $this->getFormFieldXml($form, $field->fieldname, $field->group);
+				if (!$fieldXml || !isset($fieldXml->option))
+				{
+					continue;
+				}
+
 				$fieldAvailable = $hasCurrentFilters
 					? $this->getAvailableFilterData($pk, $this->getFiltersWithoutField($currentFilters, $field->fieldname, true), false)
 					: $available;
@@ -321,26 +297,6 @@ class DharmaUniversalFilterHelper
 				if ($showOptionCounts)
 				{
 					$this->applyOptionCounts($form, $field->fieldname, $field->group, $values);
-				}
-
-				if (count($values) === 0)
-				{
-					if ($optionsEmptyMode === 'hide')
-					{
-						$form->removeField($field->fieldname, $field->group);
-					}
-					elseif ($optionsEmptyMode === 'disable')
-					{
-						$form->setFieldAttribute($field->fieldname, 'disabled', 'true', $field->group);
-
-						// Disable each option too: the custom checkbox/list layouts honour
-						// per-option state, not the field-level "disabled" attribute. Without
-						// this, a field whose values are all incompatible with the active
-						// filters would still render as fully active.
-						$this->filterFormOptions($form, $field->fieldname, $field->group, [], 'disable');
-					}
-
-					continue;
 				}
 
 				if ($emptyMode !== 'show')
@@ -534,6 +490,7 @@ class DharmaUniversalFilterHelper
 			return;
 		}
 
+		$selected = $this->normalizeFilterValues($form->getValue($fieldName, $group));
 		$hasAvailableOptions = false;
 		for ($i = count($fieldXml->option) - 1; $i >= 0; $i--)
 		{
@@ -543,7 +500,7 @@ class DharmaUniversalFilterHelper
 				continue;
 			}
 
-			if (!isset($available[$value]))
+			if (!isset($available[$value]) && !in_array($value, $selected, true))
 			{
 				if ($emptyMode === 'hide')
 				{
@@ -559,7 +516,7 @@ class DharmaUniversalFilterHelper
 				continue;
 			}
 
-			$fieldXml->option[$i]['dharma_option_count'] = (string) max(0, (int) $available[$value]);
+			$fieldXml->option[$i]['dharma_option_count'] = (string) max(0, (int) ($available[$value] ?? 0));
 			$hasAvailableOptions = true;
 		}
 
@@ -687,13 +644,13 @@ class DharmaUniversalFilterHelper
 		}
 
 		$filtersHash = md5(json_encode($currentFilters));
-		$cacheKey = $pk . ':' . ($includePrice ? 'price' : 'no-price') . ':' . $filtersHash;
+		$cacheKey = $pk . ':' . $this->getCurrency()['group'] . ':' . ($includePrice ? 'price' : 'no-price') . ':' . $filtersHash;
 		if (isset($this->_availableFilterData[$cacheKey]))
 		{
 			return $this->_availableFilterData[$cacheKey];
 		}
 
-		$priceCacheKey = $pk . ':price:' . $filtersHash;
+		$priceCacheKey = $pk . ':' . $this->getCurrency()['group'] . ':price:' . $filtersHash;
 		if (!$includePrice && isset($this->_availableFilterData[$priceCacheKey]))
 		{
 			return $this->_availableFilterData[$priceCacheKey];
@@ -701,7 +658,7 @@ class DharmaUniversalFilterHelper
 
 		// Use persistent cache for unfiltered data — it only changes when the index is rebuilt.
 		$noActiveFilters = count($currentFilters) === 0;
-		if ($noActiveFilters)
+		if ($noActiveFilters && $this->cacheEnabled)
 		{
 			try
 			{
@@ -711,7 +668,7 @@ class DharmaUniversalFilterHelper
 					->createCacheController('callback', ['defaultgroup' => 'mod_dharma_universal_filter', 'caching' => true, 'lifetime' => 15]);
 
 				$langKey      = $this->getLanguageCacheKey();
-				$persistKey   = $pk . ':' . ($includePrice ? 'price' : 'no-price') . ':' . $langKey;
+				$persistKey   = $pk . ':' . ($includePrice ? 'price' : 'no-price') . ':' . $langKey . ':' . $this->getCurrency()['group'];
 				$cachedResult = $persistentCache->get(
 					function () use ($pk, $currentFilters, $includePrice): ?array {
 						return $this->getIndexedAvailableFilterData($pk, $currentFilters, $includePrice);
@@ -742,92 +699,113 @@ class DharmaUniversalFilterHelper
 		}
 
 		$db = Factory::getContainer()->get(DatabaseInterface::class);
-		$query = $db->getQuery(true)
-			->select($db->quoteName(['ci.filter_categories', 'ci.filter_prices', 'ci.filter_fields']))
-			->from($db->quoteName('#__radicalmart_categories_items', 'ci'))
-			->where($db->quoteName('ci.state') . ' = 1')
-			->where($db->quoteName('ci.category_id') . ' = :category_id')
-			->bind(':category_id', $pk, ParameterType::INTEGER);
+		$query = $this->getCatalogQuery($db, $pk, $currentFilters)
+			->clear('select')
+			->select($db->quoteName(['ci.filter_categories', 'ci.filter_prices', 'ci.filter_fields']));
+		$result = $this->emptyFilterData();
+		$currencyGroup = $this->getCurrency()['group'];
+		$customFields = $this->getFilterableFields($db);
+		$minPrice = null;
+		$maxPrice = null;
 
-		if (Multilanguage::isEnabled())
+		foreach ($db->setQuery($query)->getIterator() as $row)
 		{
-			$query->whereIn(
-				$db->quoteName('ci.language'),
-				[Factory::getApplication()->getLanguage()->getTag(), '*'],
-				ParameterType::STRING
-			);
-		}
-
-		$rows = $db->setQuery($query)->loadObjectList();
-		$result = [
-			'count'      => count($rows),
-			'has_price'  => false,
-			'price_min'  => 0,
-			'price_max'  => 0,
-			'categories' => [],
-			'fields'     => [],
-		];
-
-		foreach ($rows as $row)
-		{
-			if (!$this->rowMatchesFilters($row, $currentFilters))
+			$result['count']++;
+			foreach (array_unique(array_filter(explode(',', (string) $row->filter_categories))) as $categoryId)
 			{
-				continue;
+				$result['categories'][$categoryId] = ($result['categories'][$categoryId] ?? 0) + 1;
 			}
 
-			foreach (array_filter(explode(',', (string) $row->filter_categories)) as $categoryId)
+			$price = $includePrice ? ($this->decodeJsonObject((string) $row->filter_prices)[$currencyGroup] ?? []) : [];
+			if (is_array($price) && !empty($price['max']) && (float) $price['max'] > 0)
 			{
-				$value = (string) (int) $categoryId;
-				$result['categories'][$value] = (int) ($result['categories'][$value] ?? 0) + 1;
+				$max = (float) $price['max'];
+				$min = (!empty($price['min']) && (float) $price['min'] > 0) ? (float) $price['min'] : $max;
+				$minPrice = $minPrice === null ? $min : min($minPrice, $min);
+				$maxPrice = $maxPrice === null ? $max : max($maxPrice, $max);
 			}
 
-			if ($includePrice)
+			$cardOptions = [];
+			foreach ($this->decodeJsonObject((string) $row->filter_fields) as $variant)
 			{
-				foreach ($this->decodeJsonObject((string) $row->filter_prices) as $price)
-				{
-					if (is_array($price) && !empty($price['max']) && (float) $price['max'] > 0)
-					{
-						$result['has_price'] = true;
-						$min = !empty($price['min']) ? (float) $price['min'] : 0;
-						$max = (float) $price['max'];
-						if ($min > 0 && ($result['price_min'] === 0 || $min < $result['price_min']))
-						{
-							$result['price_min'] = $min;
-						}
-
-						if ($max > $result['price_max'])
-						{
-							$result['price_max'] = $max;
-						}
-
-						break;
-					}
-				}
-			}
-
-			foreach ($this->decodeJsonObject((string) $row->filter_fields) as $productFields)
-			{
-				if (!is_array($productFields))
+				if (!is_array($variant) || (int) ($variant['com_radicalmart_state'] ?? 0) !== 1
+					|| !$this->productFieldsMatchFilters($variant, $currentFilters, $customFields))
 				{
 					continue;
 				}
 
-				foreach ($productFields as $alias => $value)
+				foreach (array_intersect_key($variant, $customFields) as $alias => $value)
 				{
-					if ($alias === 'com_radicalmart_state' || $alias === 'com_radicalmart_in_stock')
+					foreach ($this->normalizeFilterValues($value) as $option)
 					{
-						continue;
+						$cardOptions[$alias][$option] = true;
 					}
-
-					$this->collectAvailableFieldValues($result['fields'], (string) $alias, $value);
+				}
+			}
+			foreach ($cardOptions as $alias => $options)
+			{
+				foreach ($options as $value => $unused)
+				{
+					$result['fields'][$alias][$value] = ($result['fields'][$alias][$value] ?? 0) + 1;
 				}
 			}
 		}
 
-		$result['count'] = count($rows) > 0 ? $this->countMatchingRows($rows, $currentFilters) : 0;
-		$this->_availableFilterData[$cacheKey] = $result;
+		$result['has_price'] = $maxPrice > 0;
+		$result['price_min'] = $minPrice ?? 0;
+		$result['price_max'] = $maxPrice ?? 0;
 
-		return $result;
+		return $this->_availableFilterData[$cacheKey] = $result;
+	}
+
+	private function emptyFilterData(): array
+	{
+		return [
+			'count' => 0, 'has_price' => false, 'price_min' => 0, 'price_max' => 0,
+			'categories' => [], 'fields' => [],
+		];
+	}
+
+	private function getCatalogQuery(DatabaseInterface $db, int $pk, array $filters): QueryInterface
+	{
+		$model = new class(['name' => 'category', 'ignore_request' => true, 'dbo' => null]) extends CategoryModel {
+			protected $option = 'com_radicalmart';
+
+			public function getCatalogQuery(): QueryInterface
+			{
+				return $this->getListQuery()->clear('order');
+			}
+		};
+		$model->setDatabase($db);
+		$model->setDispatcher(Factory::getApplication()->getDispatcher());
+		$model->setContext('com_radicalmart.category');
+		$model->setState('params', ParamsHelper::getComponentParams());
+		$model->setState('category.id', $pk);
+		$model->setState('list.ordering', 'ordering');
+		$model->setState('filter.published', 1);
+		$model->setState('filter.language', Multilanguage::isEnabled());
+		$model->setState('filter.currency', $this->getCurrency()['code']);
+		foreach ($filters as $key => $value)
+		{
+			$model->setState('filter.' . $key, $value);
+		}
+
+		return $model->getCatalogQuery()
+			->leftJoin($db->quoteName('#__radicalmart_products', 'duf_p') . ' ON duf_p.id = ci.item_id AND ci.item_id > 0')
+			->leftJoin($db->quoteName('#__radicalmart_metas', 'duf_m') . ' ON duf_m.id = -ci.item_id AND ci.item_id < 0')
+			->where('(duf_p.id IS NOT NULL OR duf_m.id IS NOT NULL)');
+	}
+
+	private function getCurrency(): array
+	{
+		$filter = Factory::getApplication()->getInput()->get('filter', [], 'array');
+
+		return PriceHelper::getCurrency(is_string($filter['currency'] ?? null) ? $filter['currency'] : null);
+	}
+
+	private function getFilterableFields(DatabaseInterface $db): array
+	{
+		return $this->filterableFields ??= Indexer::getFilterableFields($db);
 	}
 
 	/**
@@ -843,41 +821,45 @@ class DharmaUniversalFilterHelper
 	 */
 	protected function getIndexedAvailableFilterData(int $pk, array $currentFilters = [], bool $includePrice = true): ?array
 	{
-		try
-		{
-			$db      = Factory::getContainer()->get(DatabaseInterface::class);
-			$itemIds = $this->getIndexedMatchingItemIds($pk, $currentFilters);
-		}
-		catch (\Throwable)
+		// An indexed card can contain several variants. With a custom filter or
+		// stock restriction the available options must come from matching variants.
+		if (!empty($currentFilters['fields']) || !empty($currentFilters['in_stock']))
 		{
 			return null;
 		}
 
-		if (count($itemIds) === 0)
+		$db = Factory::getContainer()->get(DatabaseInterface::class);
+		try
 		{
-			if (!$this->hasFilterIndexRows($pk))
-			{
-				return null;
-			}
-
-			return [
-				'count'      => 0,
-				'has_price'  => false,
-				'price_min'  => 0,
-				'price_max'  => 0,
-				'categories' => [],
-				'fields'     => [],
-			];
+			$query = $db->getQuery(true)
+				->select('COUNT(DISTINCT ' . $db->quoteName('item_id') . ')')
+				->from($db->quoteName(Indexer::INDEX_TABLE))
+				->where($db->quoteName('category_id') . ' = :category_id')
+				->bind(':category_id', $pk, ParameterType::INTEGER);
+			$this->addIndexedLanguageFilter($query);
+			$count = (int) $db->setQuery($query)->loadResult();
+		}
+		catch (\RuntimeException)
+		{
+			return null;
 		}
 
-		$result = [
-			'count'      => count($itemIds),
-			'has_price'  => false,
-			'price_min'  => 0,
-			'price_max'  => 0,
-			'categories' => [],
-			'fields'     => [],
-		];
+		if (!$count)
+		{
+			return null;
+		}
+
+		$result = $this->emptyFilterData();
+		$result['count'] = $count;
+		if ($currentFilters)
+		{
+			$itemIds = array_map('intval', $db->setQuery($this->getCatalogQuery($db, $pk, $currentFilters))->loadColumn());
+			$result['count'] = count($itemIds);
+			if (!$itemIds)
+			{
+				return $result;
+			}
+		}
 
 		$restrictToItemIds = count($currentFilters) > 0;
 		$categoryFields = ['categories', 'manufacturers', 'badges'];
@@ -925,7 +907,7 @@ class DharmaUniversalFilterHelper
 
 		if ($includePrice)
 		{
-			$currency = PriceHelper::getCurrency($this->getCurrentFilters()['currency'] ?? null);
+			$currency = $this->getCurrency();
 			$currencyGroup = (string) $currency['group'];
 			$query = $db->getQuery(true)
 				->select([
@@ -955,208 +937,6 @@ class DharmaUniversalFilterHelper
 		}
 
 		return $result;
-	}
-
-	/**
-	 * Gets item ids matching active filters in task index tables.
-	 *
-	 * @param   int    $pk              Category id.
-	 * @param   array  $currentFilters  Active request filters.
-	 *
-	 * @return  int[]
-	 *
-	 * @since  0.1.0
-	 */
-	protected function getIndexedMatchingItemIds(int $pk, array $currentFilters): array
-	{
-		$itemIds = $this->getIndexedCategoryItemIds($pk);
-		if (count($itemIds) === 0)
-		{
-			return [];
-		}
-
-		foreach (['categories', 'manufacturers', 'badges', 'in_stock'] as $fieldName)
-		{
-			if (empty($currentFilters[$fieldName]))
-			{
-				continue;
-			}
-
-			$itemIds = array_values(array_intersect(
-				$itemIds,
-				$this->getIndexedItemIdsByFieldValues($pk, $fieldName, $currentFilters[$fieldName])
-			));
-
-			if (count($itemIds) === 0)
-			{
-				return [];
-			}
-		}
-
-		foreach ($currentFilters['fields'] ?? [] as $fieldName => $values)
-		{
-			$itemIds = array_values(array_intersect(
-				$itemIds,
-				$this->getIndexedItemIdsByFieldValues($pk, (string) $fieldName, $values)
-			));
-
-			if (count($itemIds) === 0)
-			{
-				return [];
-			}
-		}
-
-		if (!empty($currentFilters['price']))
-		{
-			$itemIds = array_values(array_intersect(
-				$itemIds,
-				$this->getIndexedItemIdsByPrice($pk, $currentFilters['price'])
-			));
-		}
-
-		return array_values(array_unique(array_map('intval', $itemIds)));
-	}
-
-	/**
-	 * Gets indexed item ids for category.
-	 *
-	 * @param   int  $pk  Category id.
-	 *
-	 * @return  int[]
-	 *
-	 * @since  0.1.0
-	 */
-	protected function getIndexedCategoryItemIds(int $pk): array
-	{
-		if ($this->_indexedCategoryItemIds === null)
-		{
-			$this->_indexedCategoryItemIds = [];
-		}
-
-		$cacheKey = $pk . ':' . $this->getLanguageCacheKey();
-		if (isset($this->_indexedCategoryItemIds[$cacheKey]))
-		{
-			return $this->_indexedCategoryItemIds[$cacheKey];
-		}
-
-		$db = Factory::getContainer()->get(DatabaseInterface::class);
-		$query = $db->getQuery(true)
-			->select('DISTINCT ' . $db->quoteName('item_id'))
-			->from($db->quoteName('#__dharma_universal_filter_index'))
-			->where($db->quoteName('category_id') . ' = :category_id')
-			->bind(':category_id', $pk, ParameterType::INTEGER);
-
-		$this->addIndexedLanguageFilter($query);
-
-		$this->_indexedCategoryItemIds[$cacheKey] = array_map('intval', $db->setQuery($query)->loadColumn());
-
-		return $this->_indexedCategoryItemIds[$cacheKey];
-	}
-
-	/**
-	 * Gets indexed item ids by field values.
-	 *
-	 * @param   int     $pk         Category id.
-	 * @param   string  $fieldName  Field name.
-	 * @param   array   $values     Filter values.
-	 *
-	 * @return  int[]
-	 *
-	 * @since  0.1.0
-	 */
-	protected function getIndexedItemIdsByFieldValues(int $pk, string $fieldName, array $values): array
-	{
-		$hashes = array_map(static fn($value): string => sha1((string) $value), $values);
-		if (count($hashes) === 0)
-		{
-			return [];
-		}
-
-		sort($hashes);
-		if ($this->_indexedFieldItemIds === null)
-		{
-			$this->_indexedFieldItemIds = [];
-		}
-
-		$cacheKey = $pk . ':' . $this->getLanguageCacheKey() . ':' . $fieldName . ':' . md5(json_encode($hashes));
-		if (isset($this->_indexedFieldItemIds[$cacheKey]))
-		{
-			return $this->_indexedFieldItemIds[$cacheKey];
-		}
-
-		$db = Factory::getContainer()->get(DatabaseInterface::class);
-		$query = $db->getQuery(true)
-			->select('DISTINCT ' . $db->quoteName('item_id'))
-			->from($db->quoteName('#__dharma_universal_filter_index'))
-			->where($db->quoteName('category_id') . ' = :category_id')
-			->where($db->quoteName('field_name') . ' = :field_name')
-			->whereIn($db->quoteName('field_value_hash'), $hashes, ParameterType::STRING)
-			->bind(':category_id', $pk, ParameterType::INTEGER)
-			->bind(':field_name', $fieldName);
-
-		$this->addIndexedLanguageFilter($query);
-
-		$this->_indexedFieldItemIds[$cacheKey] = array_map('intval', $db->setQuery($query)->loadColumn());
-
-		return $this->_indexedFieldItemIds[$cacheKey];
-	}
-
-	/**
-	 * Gets indexed item ids by active price filter.
-	 *
-	 * @param   int    $pk           Category id.
-	 * @param   array  $priceFilter  Price filter.
-	 *
-	 * @return  int[]
-	 *
-	 * @since  0.1.0
-	 */
-	protected function getIndexedItemIdsByPrice(int $pk, array $priceFilter): array
-	{
-		$currency      = PriceHelper::getCurrency($this->getCurrentFilters()['currency'] ?? null);
-		$currencyGroup = (string) $currency['group'];
-		$priceFromKey  = $priceFilter['from'] !== null ? (string) (float) $priceFilter['from'] : '';
-		$priceToKey    = $priceFilter['to'] !== null ? (string) (float) $priceFilter['to'] : '';
-
-		if ($this->_indexedPriceItemIds === null)
-		{
-			$this->_indexedPriceItemIds = [];
-		}
-
-		$cacheKey = $pk . ':' . $this->getLanguageCacheKey() . ':' . $currencyGroup . ':' . $priceFromKey . ':' . $priceToKey;
-		if (isset($this->_indexedPriceItemIds[$cacheKey]))
-		{
-			return $this->_indexedPriceItemIds[$cacheKey];
-		}
-
-		$db            = Factory::getContainer()->get(DatabaseInterface::class);
-		$query         = $db->getQuery(true)
-			->select('DISTINCT ' . $db->quoteName('item_id'))
-			->from($db->quoteName('#__dharma_universal_filter_price_index'))
-			->where($db->quoteName('category_id') . ' = :category_id')
-			->where($db->quoteName('currency') . ' = :currency')
-			->bind(':category_id', $pk, ParameterType::INTEGER)
-			->bind(':currency', $currencyGroup);
-
-		if ($priceFilter['from'] !== null)
-		{
-			$priceFrom = (float) $priceFilter['from'];
-			$query->where($db->quoteName('price_max') . ' >= :price_from')
-				->bind(':price_from', $priceFrom);
-		}
-
-		if ($priceFilter['to'] !== null)
-		{
-			$priceTo = (float) $priceFilter['to'];
-			$query->where($db->quoteName('price_min') . ' <= :price_to')
-				->bind(':price_to', $priceTo);
-		}
-
-		$this->addIndexedLanguageFilter($query);
-
-		$this->_indexedPriceItemIds[$cacheKey] = array_map('intval', $db->setQuery($query)->loadColumn());
-
-		return $this->_indexedPriceItemIds[$cacheKey];
 	}
 
 	/**
@@ -1201,49 +981,6 @@ class DharmaUniversalFilterHelper
 	}
 
 	/**
-	 * Checks whether the task index contains rows for category.
-	 *
-	 * @param   int  $pk  Category id.
-	 *
-	 * @return  bool
-	 *
-	 * @since  0.1.0
-	 */
-	protected function hasFilterIndexRows(int $pk): bool
-	{
-		if ($this->_hasFilterIndexRows === null)
-		{
-			$this->_hasFilterIndexRows = [];
-		}
-
-		$cacheKey = $pk . ':' . $this->getLanguageCacheKey();
-		if (array_key_exists($cacheKey, $this->_hasFilterIndexRows))
-		{
-			return $this->_hasFilterIndexRows[$cacheKey];
-		}
-
-		try
-		{
-			$db = Factory::getContainer()->get(DatabaseInterface::class);
-			$query = $db->getQuery(true)
-				->select('COUNT(*)')
-				->from($db->quoteName('#__dharma_universal_filter_index'))
-				->where($db->quoteName('category_id') . ' = :category_id')
-				->bind(':category_id', $pk, ParameterType::INTEGER);
-
-			$this->_hasFilterIndexRows[$cacheKey] = (int) $db->setQuery($query)->loadResult() > 0;
-
-			return $this->_hasFilterIndexRows[$cacheKey];
-		}
-		catch (\Throwable)
-		{
-			$this->_hasFilterIndexRows[$cacheKey] = false;
-
-			return false;
-		}
-	}
-
-	/**
 	 * Gets active request filters for cascade calculations.
 	 *
 	 * @return  array
@@ -1266,37 +1003,52 @@ class DharmaUniversalFilterHelper
 		}
 
 		$result = [];
-		foreach (['categories', 'manufacturers', 'badges', 'in_stock'] as $name)
+		foreach (['categories', 'manufacturers', 'badges'] as $name)
 		{
-			if (!empty($filter[$name]))
+			if ($values = $this->normalizeFilterValues($filter[$name] ?? []))
 			{
-				$result[$name] = $this->normalizeFilterValues($filter[$name]);
+				$result[$name] = array_map('intval', $values);
 			}
 		}
 
-		if (!empty($filter['fields']) && is_array($filter['fields']))
+		if (is_array($filter['in_stock'] ?? null))
 		{
-			foreach ($filter['fields'] as $alias => $value)
+			$result['in_stock'] = array_filter($filter['in_stock'], 'is_scalar');
+			$result['in_stock'] = array_filter($result['in_stock']);
+		}
+
+		if (is_array($filter['fields'] ?? null))
+		{
+			$db = Factory::getContainer()->get(DatabaseInterface::class);
+			foreach (array_intersect_key($filter['fields'], $this->getFilterableFields($db)) as $alias => $value)
 			{
-				$values = $this->normalizeFilterValues($value);
-				if (count($values) > 0)
+				if (is_array($value) && (isset($value['from']) || isset($value['to'])))
 				{
-					$result['fields'][(string) $alias] = $values;
+					$bounds = array_filter(array_intersect_key($value, ['from' => true, 'to' => true]), 'is_scalar');
+					if (array_filter($bounds))
+					{
+						$result['fields'][$alias] = $bounds;
+					}
+				}
+				elseif ($values = $this->normalizeFilterValues($value))
+				{
+					$result['fields'][$alias] = $values;
 				}
 			}
 		}
 
-		if (!empty($filter['price']) && is_array($filter['price']))
+		if (is_array($filter['price'] ?? null))
 		{
-			$from = $this->normalizePriceValue($filter['price']['from'] ?? null);
-			$to   = $this->normalizePriceValue($filter['price']['to'] ?? null);
-			if ($from !== null || $to !== null)
+			$price = array_filter(array_intersect_key($filter['price'], ['from' => true, 'to' => true]), 'is_scalar');
+			if (array_filter($price))
 			{
-				$result['price'] = [
-					'from' => $from,
-					'to'   => $to,
-				];
+				$result['price'] = $price;
 			}
+		}
+
+		if (is_string($filter['search'] ?? null) && trim($filter['search']) !== '')
+		{
+			$result['search'] = $filter['search'];
 		}
 
 		$this->_currentFilters = $result;
@@ -1323,7 +1075,7 @@ class DharmaUniversalFilterHelper
 		$result = [];
 		foreach ($value as $item)
 		{
-			$item = trim((string) $item);
+			$item = is_scalar($item) ? trim((string) $item) : '';
 			if ($item !== '')
 			{
 				$result[] = $item;
@@ -1333,167 +1085,38 @@ class DharmaUniversalFilterHelper
 		return array_values(array_unique($result));
 	}
 
-	/**
-	 * Normalizes price value.
-	 *
-	 * @param   mixed  $value  Raw price value.
-	 *
-	 * @return  float|null
-	 *
-	 * @since  0.1.0
-	 */
-	protected function normalizePriceValue(mixed $value): ?float
+	private function productFieldsMatchFilters(array $variant, array $filters, array $customFields): bool
 	{
-		$value = trim(str_replace([' ', ','], ['', '.'], (string) $value));
-		if ($value === '' || !is_numeric($value))
-		{
-			return null;
-		}
-
-		return (float) $value;
-	}
-
-	/**
-	 * Counts category index rows matching active filters.
-	 *
-	 * @param   array  $rows            Category index rows.
-	 * @param   array  $currentFilters  Current filters.
-	 *
-	 * @return  int
-	 *
-	 * @since  0.1.0
-	 */
-	protected function countMatchingRows(array $rows, array $currentFilters): int
-	{
-		$count = 0;
-		foreach ($rows as $row)
-		{
-			if ($this->rowMatchesFilters($row, $currentFilters))
-			{
-				$count++;
-			}
-		}
-
-		return $count;
-	}
-
-	/**
-	 * Checks whether an indexed product row matches active filters.
-	 *
-	 * @param   object  $row             Category item index row.
-	 * @param   array   $currentFilters  Current filters.
-	 *
-	 * @return  bool
-	 *
-	 * @since  0.1.0
-	 */
-	protected function rowMatchesFilters(object $row, array $currentFilters): bool
-	{
-		if (count($currentFilters) === 0)
-		{
-			return true;
-		}
-
-		$rowCategories = array_filter(array_map('trim', explode(',', (string) $row->filter_categories)));
-		foreach (['categories', 'manufacturers', 'badges'] as $name)
-		{
-			if (!empty($currentFilters[$name]) && count(array_intersect($currentFilters[$name], $rowCategories)) === 0)
-			{
-				return false;
-			}
-		}
-
-		if (!empty($currentFilters['price']) && !$this->rowMatchesPriceFilter($row, $currentFilters['price']))
+		if (!empty($filters['in_stock']) && (int) ($variant['com_radicalmart_in_stock'] ?? 0) !== 1)
 		{
 			return false;
 		}
 
-		if (empty($currentFilters['fields']))
+		foreach ($filters['fields'] ?? [] as $alias => $values)
 		{
-			return true;
-		}
-
-		foreach ($this->decodeJsonObject((string) $row->filter_fields) as $productFields)
-		{
-			if (!is_array($productFields))
+			$params = $customFields[$alias]->params;
+			$value = $variant[$alias] ?? null;
+			$type = $params->get('type');
+			if ($type === 'number' || $type === 'range')
 			{
+				$minRaw = $type === 'range' ? (is_array($value) ? ($value['from'] ?? null) : null) : $value;
+				$maxRaw = $type === 'range' ? (is_array($value) ? ($value['to'] ?? null) : null) : $value;
+				$min = ($minRaw !== null && $minRaw !== '' && is_scalar($minRaw)) ? (float) str_replace(',', '.', (string) $minRaw) : null;
+				$max = ($maxRaw !== null && $maxRaw !== '' && is_scalar($maxRaw)) ? (float) str_replace(',', '.', (string) $maxRaw) : null;
+				$filterFrom = isset($values['from']) && $values['from'] !== '' ? (float) str_replace(',', '.', (string) $values['from']) : null;
+				$filterTo = isset($values['to']) && $values['to'] !== '' ? (float) str_replace(',', '.', (string) $values['to']) : null;
+				if (($filterFrom !== null && ($max === null || $max < $filterFrom))
+					|| ($filterTo !== null && ($min === null || $min > $filterTo)))
+				{
+					return false;
+				}
 				continue;
 			}
 
-			if ($this->productFieldsMatchFilters($productFields, $currentFilters['fields']))
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * Checks whether indexed price data matches active price filter.
-	 *
-	 * @param   object  $row          Category item index row.
-	 * @param   array   $priceFilter  Price filter.
-	 *
-	 * @return  bool
-	 *
-	 * @since  0.1.0
-	 */
-	protected function rowMatchesPriceFilter(object $row, array $priceFilter): bool
-	{
-		foreach ($this->decodeJsonObject((string) $row->filter_prices) as $price)
-		{
-			if (!is_array($price))
-			{
-				continue;
-			}
-
-			$min = !empty($price['min']) ? (float) $price['min'] : 0;
-			$max = !empty($price['max']) ? (float) $price['max'] : 0;
-			if ($max <= 0)
-			{
-				continue;
-			}
-
-			if ($priceFilter['from'] !== null && $max < (float) $priceFilter['from'])
-			{
-				continue;
-			}
-
-			if ($priceFilter['to'] !== null && $min > (float) $priceFilter['to'])
-			{
-				continue;
-			}
-
-			return true;
-		}
-
-		return false;
-	}
-
-	/**
-	 * Checks whether product field values match active field filters.
-	 *
-	 * @param   array  $productFields  Indexed product fields.
-	 * @param   array  $fieldFilters   Active field filters.
-	 *
-	 * @return  bool
-	 *
-	 * @since  0.1.0
-	 */
-	protected function productFieldsMatchFilters(array $productFields, array $fieldFilters): bool
-	{
-		foreach ($fieldFilters as $alias => $values)
-		{
-			if (!array_key_exists($alias, $productFields))
-			{
-				return false;
-			}
-
-			$productValues = [];
-			$this->collectAvailableFieldValues($productValues, (string) $alias, $productFields[$alias]);
-			$productValues = array_keys($productValues[$alias] ?? []);
-			if (count(array_intersect($values, $productValues)) === 0)
+			$matches = count(array_intersect($values, $this->normalizeFilterValues($value)));
+			$multiple = $type === 'checkboxes' || $params->get('multiple', false);
+			$required = $multiple && $params->get('display_filter_operator') === 'and' ? count($values) : 1;
+			if ($matches < $required)
 			{
 				return false;
 			}
@@ -1579,41 +1202,6 @@ class DharmaUniversalFilterHelper
 		}
 
 		return $result;
-	}
-
-	/**
-	 * Collects scalar product field values recursively.
-	 *
-	 * @param   array   $fields  Available fields accumulator.
-	 * @param   string  $alias   Field alias.
-	 * @param   mixed   $value   Product field value.
-	 *
-	 * @return  void
-	 *
-	 * @since  0.1.0
-	 */
-	protected function collectAvailableFieldValues(array &$fields, string $alias, mixed $value): void
-	{
-		if (!isset($fields[$alias]))
-		{
-			$fields[$alias] = [];
-		}
-
-		if (is_array($value))
-		{
-			foreach ($value as $item)
-			{
-				$this->collectAvailableFieldValues($fields, $alias, $item);
-			}
-
-			return;
-		}
-
-		$value = trim((string) $value);
-		if ($value !== '')
-		{
-			$fields[$alias][$value] = (int) ($fields[$alias][$value] ?? 0) + 1;
-		}
 	}
 
 	/**

@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS `#__dharma_universal_filter_index` (
 	`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 	`category_id` INT UNSIGNED NOT NULL DEFAULT 0,
-	`item_id` INT UNSIGNED NOT NULL DEFAULT 0,
+	`item_id` INT NOT NULL DEFAULT 0,
 	`field_name` VARCHAR(191) NOT NULL DEFAULT '',
 	`field_value` VARCHAR(255) NOT NULL DEFAULT '',
 	`field_value_hash` CHAR(40) NOT NULL DEFAULT '',
@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS `#__dharma_universal_filter_index` (
 CREATE TABLE IF NOT EXISTS `#__dharma_universal_filter_price_index` (
 	`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 	`category_id` INT UNSIGNED NOT NULL DEFAULT 0,
-	`item_id` INT UNSIGNED NOT NULL DEFAULT 0,
+	`item_id` INT NOT NULL DEFAULT 0,
 	`currency` VARCHAR(32) NOT NULL DEFAULT '',
 	`price_min` DECIMAL(20,6) NOT NULL DEFAULT 0,
 	`price_max` DECIMAL(20,6) NOT NULL DEFAULT 0,

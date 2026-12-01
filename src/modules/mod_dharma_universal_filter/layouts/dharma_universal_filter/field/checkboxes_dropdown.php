@@ -25,7 +25,7 @@ if (!is_array($value))
 	$value = $value === null || $value === '' ? [] : [$value];
 }
 
-$selectedCount = count(array_filter($value, static fn($item): bool => (string) $item !== ''));
+$selectedCount = count(array_filter($value, static fn($item): bool => is_scalar($item) && (string) $item !== ''));
 $label = $field ? Text::_($form->getFieldAttribute($name, 'label', $name, $group)) : Text::_('JSELECT');
 $summary = $selectedCount > 0 ? $label : Text::_('MOD_DHARMA_UNIVERSAL_FILTER_ALL');
 $params = $displayData['params'] ?? null;
@@ -40,7 +40,7 @@ $input = preg_replace('/\s+onchange=(["\']).*?\1/i', '', $form->getInput($name, 
 		 data-empty="<?php echo htmlspecialchars(Text::_('MOD_DHARMA_UNIVERSAL_FILTER_ALL'), ENT_QUOTES, 'UTF-8'); ?>"
 		 data-reset="<?php echo htmlspecialchars(Text::_('MOD_DHARMA_UNIVERSAL_FILTER_RESET_BUTTON'), ENT_QUOTES, 'UTF-8'); ?>">
 	<summary class="duf-checkselect__button">
-		<span class="duf-checkselect__text"><?php echo $summary; ?></span>
+		<span class="duf-checkselect__text"><?php echo htmlspecialchars($summary, ENT_QUOTES, 'UTF-8'); ?></span>
 		<?php if ($selectedCount > 0): ?>
 			<span class="duf-checkselect__count"><?php echo $selectedCount; ?></span>
 			<span class="duf-checkselect__clear"

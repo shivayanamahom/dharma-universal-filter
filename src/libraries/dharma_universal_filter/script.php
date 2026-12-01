@@ -12,10 +12,8 @@
 \defined('_JEXEC') or die;
 
 use Joomla\CMS\Application\AdministratorApplication;
-use Joomla\CMS\Factory;
 use Joomla\CMS\Installer\InstallerAdapter;
 use Joomla\CMS\Installer\InstallerScriptInterface;
-use Joomla\Database\DatabaseInterface;
 use Joomla\DI\Container;
 use Joomla\DI\ServiceProviderInterface;
 
@@ -29,15 +27,11 @@ return new class implements ServiceProviderInterface {
 
 			public function install(InstallerAdapter $adapter): bool
 			{
-				$this->runSqlFile('install.mysql.utf8.sql');
-
 				return true;
 			}
 
 			public function update(InstallerAdapter $adapter): bool
 			{
-				$this->runSqlFile('install.mysql.utf8.sql');
-
 				return true;
 			}
 
@@ -56,48 +50,27 @@ return new class implements ServiceProviderInterface {
 			{
 				if (in_array($type, ['install', 'update'], true))
 				{
-					$this->runSqlFile('install.mysql.utf8.sql');
+					$this->prepareIndexSchema($type === 'update');
 				}
 
 				return true;
 			}
 
-			/**
-			 * Executes the statements of a packaged SQL file.
-			 *
-			 * @param   string  $file  File name inside the library sql folder.
-			 *
-			 * @return  void
-			 */
-			private function runSqlFile(string $file): void
+			private function prepareIndexSchema(bool $isUpdate): void
 			{
-				$paths = [
-					JPATH_LIBRARIES . '/dharma_universal_filter/sql/' . $file,
-					__DIR__ . '/sql/' . $file,
-				];
+				require_once JPATH_LIBRARIES . '/dharma_universal_filter/src/Indexer.php';
 
-				$sql = '';
-				foreach ($paths as $path)
+				$indexer  = new \Dharma\UniversalFilter\Indexer();
+				$migrated = $indexer->ensureTables();
+				if ($isUpdate && $migrated)
 				{
-					if (is_file($path))
+					try
 					{
-						$sql = (string) file_get_contents($path);
-						break;
+						$indexer->refresh();
 					}
-				}
-
-				if ($sql === '')
-				{
-					return;
-				}
-
-				$db = Factory::getContainer()->get(DatabaseInterface::class);
-				foreach ($db->splitSql($sql) as $statement)
-				{
-					$statement = trim($statement);
-					if ($statement !== '')
+					catch (\Throwable)
 					{
-						$db->setQuery($statement)->execute();
+						// Index rebuild can also be run via CLI/task if interrupted on large catalogs.
 					}
 				}
 			}

@@ -41,39 +41,37 @@ foreach ($classAttributes[1] ?? [] as $classList)
 
 $hasMore = $limited && $optionCount > $visibleCount;
 
-// The module's JS applies `hidden` after DOM ready. Add the same state to the
-// server-rendered markup so a refresh never paints all options first and then
-// collapses the list (or briefly shows a useless button for short lists).
-if ($hasMore)
+if ($hasMore && stripos($inputHtml, '<li') !== false)
 {
 	$optionIndex = 0;
 	$inputHtml = preg_replace_callback(
-		'~<([a-z][a-z0-9]*)\b([^>]*)>~i',
+		'~<li\b([^>]*)>(.*?)</li>~is',
 		static function (array $match) use (&$optionIndex, $visibleCount): string {
-			$classAttributes = [];
-			preg_match('~class\s*=\s*["\']([^"\']*)["\']~i', $match[2], $classAttributes);
-
-			if (!preg_match('/(?:^|\s)(?:form-check|rm-color-swatches__option)(?:\s|$)/', $classAttributes[1] ?? ''))
+			if (!preg_match('~class\s*=\s*["\'][^"\']*(?:form-check|rm-color-swatches__option)[^"\']*["\']~i', $match[2]))
 			{
 				return $match[0];
 			}
 
-			$isVisible = $optionIndex++ < $visibleCount;
+			$isExtra = $optionIndex++ >= $visibleCount;
+			$isChecked = preg_match('~<input\b[^>]*\bchecked\b~i', $match[2]) === 1;
+			if ($isExtra && !$isChecked && !preg_match('~\bhidden\b~i', $match[1]))
+			{
+				return '<li' . $match[1] . ' hidden>' . $match[2] . '</li>';
+			}
 
-			return $isVisible
-				? $match[0]
-				: '<' . $match[1] . $match[2] . ' hidden>';
+			return $match[0];
 		},
 		$inputHtml
 	);
 }
+
 ?>
 <div class="duf-vchecklist" data-duf-vchecklist="1" data-visible-count="<?php echo $visibleCount; ?>"
 	 data-show-all="<?php echo htmlspecialchars(Text::_('MOD_DHARMA_UNIVERSAL_FILTER_SHOW_ALL'), ENT_QUOTES, 'UTF-8'); ?>"
 	 data-hide-extra="<?php echo htmlspecialchars(Text::_('MOD_DHARMA_UNIVERSAL_FILTER_HIDE_EXTRA'), ENT_QUOTES, 'UTF-8'); ?>">
 	<?php echo $inputHtml; ?>
 	<?php if ($hasMore): ?>
-		<button type="button" class="duf-vchecklist__toggle" data-duf-vchecklist-toggle>
+		<button type="button" class="duf-vchecklist__toggle" data-duf-vchecklist-toggle aria-expanded="false">
 			<span data-duf-vchecklist-label><?php echo Text::_('MOD_DHARMA_UNIVERSAL_FILTER_SHOW_ALL'); ?></span>
 			<span class="duf-vchecklist__chevron" aria-hidden="true"></span>
 		</button>

@@ -13,6 +13,7 @@ namespace Joomla\Module\DharmaUniversalFilter\Site\Field;
 
 \defined('_JEXEC') or die;
 
+use Dharma\UniversalFilter\Indexer;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\Field\SubformField;
 use Joomla\CMS\Language\Text;
@@ -135,14 +136,7 @@ class FilterfieldsconfigField extends SubformField
 		try
 		{
 			$db = Factory::getContainer()->get(DatabaseInterface::class);
-			$query = $db->getQuery(true)
-				->select($db->quoteName(['alias', 'title']))
-				->from($db->quoteName('#__radicalmart_fields'))
-				->where($db->quoteName('area') . ' = ' . $db->quote('products'))
-				->where($db->quoteName('state') . ' = 1')
-				->order($db->quoteName('ordering') . ' ASC');
-
-			foreach ($db->setQuery($query)->loadObjectList() as $field)
+			foreach (Indexer::getFilterableFields($db) as $field)
 			{
 				$fields[] = [
 					'value' => (string) $field->alias,

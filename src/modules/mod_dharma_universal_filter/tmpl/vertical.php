@@ -11,11 +11,9 @@
 
 defined('_JEXEC') or die;
 
-use Joomla\CMS\Factory;
 use Joomla\CMS\Form\Form;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Layout\LayoutHelper;
-use Joomla\CMS\Uri\Uri;
 use Joomla\Registry\Registry;
 
 /**
@@ -71,39 +69,13 @@ $normalizeConfig = static function (mixed $value): array {
 	return $result;
 };
 
+$showSubmit = (int) $params->get('show_search_button', 1) === 1
+	|| (int) $params->get('ajax', 0) === 0 || (int) $params->get('ajax_auto_submit', 0) === 0;
 $fieldsConfig  = $normalizeConfig($params->get('fields_config', []));
 $offcanvasMode = (string) $params->get('offcanvas_mode', 'mobile');
 $offcanvasMode = in_array($offcanvasMode, ['never', 'mobile', 'always'], true) ? $offcanvasMode : 'mobile';
 $showOffcanvas = $offcanvasMode !== 'never';
 $showInline    = $offcanvasMode !== 'always';
-
-$assets = Factory::getApplication()->getDocument()->getWebAssetManager();
-$assets->useScript('bootstrap.collapse');
-if ($showOffcanvas)
-{
-	$assets->useScript('bootstrap.offcanvas');
-}
-
-$onSubmit = '';
-if ($params->get('ajax', 0))
-{
-	if ($assets->assetExists('script', 'mod_dharma_universal_filter.ajax'))
-	{
-		$assets->useScript('mod_dharma_universal_filter.ajax');
-	}
-	else
-	{
-		$assets->registerAndUseScript(
-			'mod_dharma_universal_filter.ajax',
-			'media/mod_dharma_universal_filter/js/ajax.min.js',
-			['version' => 'auto'],
-			['defer' => true, 'type' => 'module'],
-			['core']
-		);
-	}
-
-	$onSubmit = 'window.DharmaUniversalFilter?.ajaxSubmit(event);';
-}
 
 $availableFields = [];
 foreach ($form->getFieldsets() as $key => $fieldset)
@@ -120,7 +92,7 @@ if (count($fieldsConfig) > 0)
 	foreach ($fieldsConfig as $row)
 	{
 		$fieldName = (string) $row['field'];
-		if (($row['show'] ?? '1') !== '1' || empty($availableFields[$fieldName]))
+		if ((int) ($row['show'] ?? 1) !== 1 || empty($availableFields[$fieldName]))
 		{
 			continue;
 		}
@@ -145,12 +117,12 @@ else
 }
 
 $activeCount = 0;
-foreach ($availableFields as $field)
+foreach (array_column($renderFields, 'field') as $field)
 {
 	$value = $form->getValue($field->fieldname, $field->group);
 	if (is_array($value))
 	{
-		$activeCount += count(array_filter($value, static fn($item): bool => (string) $item !== ''));
+		$activeCount += count(array_filter($value, static fn($item): bool => is_scalar($item) && (string) $item !== ''));
 	}
 	elseif (!empty($value) && $value !== '')
 	{
@@ -199,10 +171,12 @@ $resolveFieldLayout = static function (array $config, string $name, string $grou
 	};
 };
 
-$renderFilterForm = static function (string $suffix, string $formClass = '') use ($action, $form, $formId, $module, $onSubmit, $params, $renderFields, $resolveFieldLayout): void {
+$renderFilterForm = static function (string $suffix, string $formClass = '') use ($action, $form, $formId, $module, $params, $showSubmit, $renderFields, $resolveFieldLayout): void {
 	?>
-	<form action="<?php echo $action; ?>" method="get" onsubmit="<?php echo $onSubmit; ?>"
-		  data-dharma-filter-ajax="<?php echo $formId . $suffix; ?>"
+	<form action="<?php echo htmlspecialchars($action, ENT_QUOTES, 'UTF-8'); ?>" method="get"
+		  data-duf-ajax="<?php echo (int) $params->get('ajax', 0); ?>"
+          data-duf-auto="<?php echo (int) $params->get('ajax_auto_submit', 0); ?>"
+          data-dharma-filter-ajax="<?php echo $formId . $suffix; ?>"
 		  class="duf-vfilter <?php echo $formClass; ?>">
 		<div class="accordion duf-vfilter__accordion" id="<?php echo $formId . $suffix; ?>_accordion">
 			<?php
@@ -239,7 +213,7 @@ $renderFilterForm = static function (string $suffix, string $formClass = '') use
 								data-bs-target="#<?php echo $contentId; ?>"
 								aria-expanded="<?php echo $open ? 'true' : 'false'; ?>"
 								aria-controls="<?php echo $contentId; ?>">
-							<?php echo Text::_($form->getFieldAttribute($name, 'label', $name, $group)); ?>
+							<?php echo htmlspecialchars(Text::_($form->getFieldAttribute($name, 'label', $name, $group)), ENT_QUOTES, 'UTF-8'); ?>
 						</button>
 					</div>
 					<div id="<?php echo $contentId; ?>" class="accordion-collapse collapse <?php echo $open; ?>"
@@ -252,7 +226,6 @@ $renderFilterForm = static function (string $suffix, string $formClass = '') use
 								'name'     => $name,
 								'module'   => $module,
 								'params'   => $params,
-								'onSubmit' => $onSubmit,
 								'config'   => $renderField['config'],
 							]); ?>
 						</div>
@@ -260,15 +233,15 @@ $renderFilterForm = static function (string $suffix, string $formClass = '') use
 				</div>
 			<?php endforeach; ?>
 		</div>
-		<?php if ((int) $params->get('show_search_button', 1) === 1 || (int) $params->get('show_reset_button', 1) === 1): ?>
+		<?php if ($showSubmit || (int) $params->get('show_reset_button', 1) === 1): ?>
 			<div class="duf-vfilter__actions">
-				<?php if ((int) $params->get('show_search_button', 1) === 1): ?>
+				<?php if ($showSubmit): ?>
 					<button type="submit" class="duf-hfilter__btn duf-hfilter__btn--primary duf-vfilter__btn">
 						<?php echo Text::_('JGLOBAL_FILTER_BUTTON'); ?>
 					</button>
 				<?php endif; ?>
 				<?php if ((int) $params->get('show_reset_button', 1) === 1): ?>
-					<a href="<?php echo $action; ?>" class="duf-hfilter__btn duf-hfilter__btn--reset duf-vfilter__btn">
+					<a href="<?php echo htmlspecialchars($action, ENT_QUOTES, 'UTF-8'); ?>" data-duf-reset class="duf-hfilter__btn duf-hfilter__btn--reset duf-vfilter__btn">
 						<?php echo Text::_('MOD_DHARMA_UNIVERSAL_FILTER_RESET_BUTTON'); ?>
 					</a>
 				<?php endif; ?>
@@ -284,92 +257,16 @@ $offcanvasClass = $offcanvasMode === 'mobile'
 	: 'offcanvas offcanvas-start duf-offcanvas';
 $inlineClass = $offcanvasMode === 'mobile' ? 'd-none d-lg-flex' : '';
 
-static $ajaxScriptLoaded = false;
-static $filterStyleLoaded = false;
-$filterStyleVersion = is_file(JPATH_ROOT . '/media/mod_dharma_universal_filter/css/filter.css')
-	? (string) filemtime(JPATH_ROOT . '/media/mod_dharma_universal_filter/css/filter.css')
-	: '1';
-$ajaxScriptVersion = is_file(JPATH_ROOT . '/media/mod_dharma_universal_filter/js/ajax.min.js')
-	? (string) filemtime(JPATH_ROOT . '/media/mod_dharma_universal_filter/js/ajax.min.js')
-	: '1';
 ?>
-<?php if (!$filterStyleLoaded): ?>
-	<link rel="stylesheet" href="<?php echo Uri::root(true); ?>/media/mod_dharma_universal_filter/css/filter.css?v=<?php echo $filterStyleVersion; ?>">
-	<?php $filterStyleLoaded = true; ?>
-<?php endif; ?>
-<?php if ($params->get('ajax', 0) && !$ajaxScriptLoaded): ?>
-	<script src="<?php echo Uri::root(true); ?>/media/mod_dharma_universal_filter/js/ajax.min.js?v=<?php echo $ajaxScriptVersion; ?>"></script>
-	<?php $ajaxScriptLoaded = true; ?>
-<?php endif; ?>
-<?php if ($stickyEnabled): ?>
-	<script>
-		(function () {
-			if (window.DharmaUniversalFilterSticky) return;
-			window.DharmaUniversalFilterSticky = true;
-			var states = new Map();
-			function reset(el, state) {
-				el.classList.remove('duf-filter-sticky--fixed');
-				el.style.left = '';
-				el.style.width = '';
-				if (state.placeholder) state.placeholder.hidden = true;
-			}
-			function ensure(el) {
-				if (states.has(el)) return states.get(el);
-				var placeholder = document.createElement('div');
-				placeholder.hidden = true;
-				el.parentNode.insertBefore(placeholder, el);
-				var state = {placeholder: placeholder, start: null};
-				states.set(el, state);
-				return state;
-			}
-			function update() {
-				document.querySelectorAll('.duf-filter-sticky').forEach(function (el) {
-					var state = ensure(el);
-					if (getComputedStyle(el).display === 'none') {
-						reset(el, state);
-						state.start = null;
-						return;
-					}
-					var top = parseInt(el.dataset.dufStickyTop || '0', 10) || 0;
-					var anchor = state.placeholder.hidden ? el : state.placeholder;
-					var rect = anchor.getBoundingClientRect();
-					var pageTop = window.scrollY + rect.top;
-					if (state.start === null) state.start = pageTop - top;
-					if (window.scrollY > state.start) {
-						state.placeholder.hidden = false;
-						state.placeholder.style.height = el.offsetHeight + 'px';
-						state.placeholder.style.width = rect.width + 'px';
-						el.classList.add('duf-filter-sticky--fixed');
-						el.style.top = top + 'px';
-						el.style.left = rect.left + 'px';
-						el.style.width = rect.width + 'px';
-					} else {
-						reset(el, state);
-					}
-				});
-			}
-			window.addEventListener('scroll', update, {passive: true});
-			window.addEventListener('resize', function () {
-				states.forEach(function (state, el) {
-					reset(el, state);
-					state.start = null;
-				});
-				update();
-			});
-			document.addEventListener('DOMContentLoaded', update);
-			update();
-		})();
-	</script>
-<?php endif; ?>
+
 
 <?php if ($showOffcanvas): ?>
 	<div class="<?php echo $buttonClass . $stickyClass; ?>"<?php echo $stickyAttrs; ?>>
 		<button class="duf-filter-toggle" type="button" data-bs-toggle="offcanvas"
 				data-bs-target="#<?php echo $offcanvasId; ?>" aria-controls="<?php echo $offcanvasId; ?>">
 			<span><?php echo Text::_('MOD_DHARMA_UNIVERSAL_FILTER_BUTTON'); ?></span>
-			<?php if ($activeCount > 0): ?>
-				<span class="duf-filter-toggle__badge"><?php echo $activeCount; ?></span>
-			<?php endif; ?>
+			<span class="duf-filter-toggle__badge" data-duf-badge="<?php echo $formId; ?>"
+                    <?php if (!$activeCount) echo 'hidden'; ?>><?php echo $activeCount; ?></span>
 		</button>
 	</div>
 	<div class="<?php echo $offcanvasClass; ?>" tabindex="-1" id="<?php echo $offcanvasId; ?>"
@@ -377,9 +274,8 @@ $ajaxScriptVersion = is_file(JPATH_ROOT . '/media/mod_dharma_universal_filter/js
 		<div class="offcanvas-header">
 			<div class="duf-offcanvas__title" id="<?php echo $offcanvasId; ?>_label">
 				<?php echo Text::_('MOD_DHARMA_UNIVERSAL_FILTER_BUTTON'); ?>
-				<?php if ($activeCount > 0): ?>
-					<span class="duf-filter-toggle__badge"><?php echo $activeCount; ?></span>
-				<?php endif; ?>
+				<span class="duf-filter-toggle__badge" data-duf-badge="<?php echo $formId; ?>"
+                    <?php if (!$activeCount) echo 'hidden'; ?>><?php echo $activeCount; ?></span>
 			</div>
 			<button type="button" class="btn-close" data-bs-dismiss="offcanvas"
 					aria-label="<?php echo Text::_('MOD_DHARMA_UNIVERSAL_FILTER_CLOSE'); ?>"></button>

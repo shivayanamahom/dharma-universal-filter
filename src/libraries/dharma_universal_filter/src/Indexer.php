@@ -96,19 +96,19 @@ class Indexer
 	}
 
 	/**
-	 * Creates the index tables when missing.
+	 * Creates or migrates the index tables. Returns true when legacy columns were altered.
 	 *
-	 * @return  void
+	 * @return  bool
 	 *
 	 * @since  0.2.0
 	 */
-	public function ensureTables(): void
+	public function ensureTables(): bool
 	{
 		$file = \dirname(__DIR__) . '/sql/install.mysql.utf8.sql';
 		$sql  = is_file($file) ? (string) file_get_contents($file) : '';
 		if ($sql === '')
 		{
-			return;
+			return false;
 		}
 
 		foreach ($this->db->splitSql($sql) as $statement)
@@ -119,124 +119,147 @@ class Indexer
 				$this->db->setQuery($statement)->execute();
 			}
 		}
-	}
 
-	/**
-	 * Reindexes a single product.
-	 *
-	 * @param   int   $productId       Product id.
-	 * @param   bool  $deleteExisting  Whether to remove existing index rows first.
-	 *
-	 * @return  void
-	 *
-	 * @since  0.2.0
-	 */
-	public function reindexProduct(int $productId, bool $deleteExisting = true): void
-	{
-		$this->reindexProducts([$productId], $deleteExisting);
-	}
-
-	/**
-	 * Reindexes a set of products inside a single transaction.
-	 *
-	 * @param   array  $productIds      Product ids.
-	 * @param   bool   $deleteExisting  Whether to remove existing index rows first.
-	 *
-	 * @return  void
-	 *
-	 * @since  0.2.0
-	 */
-	public function reindexProducts(array $productIds, bool $deleteExisting = true): void
-	{
-		$this->ensureTables();
-
-		$productIds = $this->normalizeIds($productIds);
-		if (count($productIds) === 0)
+		$migrated = false;
+		foreach ([self::INDEX_TABLE, self::PRICE_TABLE] as $table)
 		{
-			return;
-		}
-
-		$valueRows = [];
-		$priceRows = [];
-		foreach (array_chunk($productIds, self::PRODUCT_FETCH_CHUNK) as $chunk)
-		{
-			foreach ($this->loadProducts($chunk) as $product)
+			$columns = $this->db->getTableColumns($table, false);
+			if (isset($columns['item_id']->Type)
+				&& str_contains(strtolower((string) $columns['item_id']->Type), 'unsigned'))
 			{
-				$this->appendProductIndexRows($product, $valueRows, $priceRows);
+				$this->db->setQuery('ALTER TABLE ' . $this->db->quoteName($table)
+					. ' MODIFY item_id INT NOT NULL DEFAULT 0')->execute();
+				$migrated = true;
 			}
 		}
 
-		$this->db->transactionStart();
+		return $migrated;
+	}
+
+	/**
+	 * Refresh catalog cards, or replace both indexes atomically when no IDs are supplied.
+	 */
+	public function refresh(?array $itemIds = null): array
+	{
+		if ($itemIds !== null)
+		{
+			$itemIds = $this->normalizeIds($itemIds);
+			if (!$itemIds)
+			{
+				return [0, 0];
+			}
+		}
+
+		$lock = $this->db->quote('dharma_filter_' . sha1($this->db->getPrefix()));
+		if ((int) $this->db->setQuery('SELECT GET_LOCK(' . $lock . ', 15)')->loadResult() !== 1)
+		{
+			throw new \RuntimeException('Could not acquire the Dharma Universal Filter index lock.');
+		}
 
 		try
 		{
-			if ($deleteExisting)
-			{
-				$this->deleteProductsIndex($productIds);
-			}
-
-			$this->insertRows(self::INDEX_TABLE, $this->valueColumns(), $valueRows);
-			$this->insertRows(self::PRICE_TABLE, $this->priceColumns(), $priceRows);
-
-			$this->db->transactionCommit();
-		}
-		catch (\Throwable $exception)
-		{
-			$this->db->transactionRollback();
-
-			throw $exception;
-		}
-
-		$this->cleanCache();
-	}
-
-	/**
-	 * Rebuilds the whole index from scratch.
-	 *
-	 * @return  array  [valueRowCount, priceRowCount]
-	 *
-	 * @since  0.2.0
-	 */
-	public function rebuildAll(): array
-	{
-		$this->ensureTables();
-		$this->truncateIndexes();
-
-		$valueTotal = 0;
-		$priceTotal = 0;
-
-		foreach ($this->getAllProductIdBatches(self::PRODUCT_FETCH_CHUNK) as $chunk)
-		{
-			$valueRows = [];
-			$priceRows = [];
-			foreach ($this->loadProducts($chunk) as $product)
-			{
-				$this->appendProductIndexRows($product, $valueRows, $priceRows);
-			}
-
-			$this->db->transactionStart();
-
+			$this->filterableFieldAliases = null;
+			$this->db->transactionStart(true);
 			try
 			{
-				$this->insertRows(self::INDEX_TABLE, $this->valueColumns(), $valueRows);
-				$this->insertRows(self::PRICE_TABLE, $this->priceColumns(), $priceRows);
+				if ($itemIds === null)
+				{
+					foreach ([self::INDEX_TABLE, self::PRICE_TABLE] as $table)
+					{
+						$this->db->setQuery($this->db->getQuery(true)->delete($this->db->quoteName($table)))->execute();
+					}
+				}
+				else
+				{
+					$this->deleteProductsIndex($itemIds);
+				}
 
-				$this->db->transactionCommit();
+				$valueTotal = $priceTotal = 0;
+				$batches = $itemIds === null
+					? $this->getAllProductIdBatches(self::PRODUCT_FETCH_CHUNK)
+					: array_chunk($itemIds, self::PRODUCT_FETCH_CHUNK);
+				foreach ($batches as $chunk)
+				{
+					$valueRows = $priceRows = [];
+					foreach ($this->loadProducts($chunk) as $row)
+					{
+						$this->appendProductIndexRows($row, $valueRows, $priceRows);
+					}
+
+					$this->insertRows(self::INDEX_TABLE, $this->valueColumns(), $valueRows);
+					$this->insertRows(self::PRICE_TABLE, $this->priceColumns(), $priceRows);
+					$valueTotal += count($valueRows);
+					$priceTotal += count($priceRows);
+				}
+
+				$this->db->transactionCommit(true);
 			}
 			catch (\Throwable $exception)
 			{
-				$this->db->transactionRollback();
-
+				$this->db->transactionRollback(true);
 				throw $exception;
 			}
-
-			$valueTotal += count($valueRows);
-			$priceTotal += count($priceRows);
+		}
+		finally
+		{
+			$this->db->setQuery('SELECT RELEASE_LOCK(' . $lock . ')')->loadResult();
 		}
 
 		$this->cleanCache();
 
 		return [$valueTotal, $priceTotal];
+	}
+
+	public function rebuildAll(): array
+	{
+		return $this->refresh();
+	}
+
+	/**
+	 * Reindexes a single product or meta item.
+	 */
+	public function reindexProduct(int $productId): void
+	{
+		$this->reindexProducts([$productId]);
+	}
+
+	/**
+	 * Reindexes a list of product or meta items.
+	 */
+	public function reindexProducts(array $productIds, bool $deleteExisting = true): void
+	{
+		$productIds = $this->normalizeIds($productIds);
+		if ($productIds !== [])
+		{
+			$this->refresh($productIds);
+		}
+	}
+
+	/**
+	 * Empties both index tables safely under the indexer lock.
+	 */
+	public function truncateIndexes(): void
+	{
+		$this->ensureTables();
+		$lock = $this->db->quote('dharma_filter_' . sha1($this->db->getPrefix()));
+		if ((int) $this->db->setQuery('SELECT GET_LOCK(' . $lock . ', 15)')->loadResult() !== 1)
+		{
+			throw new \RuntimeException('Could not acquire the Dharma Universal Filter index lock.');
+		}
+
+		try
+		{
+			foreach ([self::INDEX_TABLE, self::PRICE_TABLE] as $table)
+			{
+				$this->db->truncateTable($table);
+			}
+		}
+		finally
+		{
+			$this->db->setQuery('SELECT RELEASE_LOCK(' . $lock . ')')->loadResult();
+		}
+
+		$this->cleanCache();
 	}
 
 	/**
@@ -248,7 +271,7 @@ class Indexer
 	 *
 	 * @since  0.2.0
 	 */
-	public function deleteProductsIndex(array $productIds): void
+	private function deleteProductsIndex(array $productIds): void
 	{
 		$productIds = $this->normalizeIds($productIds);
 		if (count($productIds) === 0)
@@ -264,20 +287,6 @@ class Indexer
 
 			$this->db->setQuery($query)->execute();
 		}
-	}
-
-	/**
-	 * Empties both index tables.
-	 *
-	 * @return  void
-	 *
-	 * @since  0.2.0
-	 */
-	public function truncateIndexes(): void
-	{
-		$this->ensureTables();
-		$this->db->truncateTable(self::INDEX_TABLE);
-		$this->db->truncateTable(self::PRICE_TABLE);
 	}
 
 	/**
@@ -338,16 +347,16 @@ class Indexer
 	 */
 	private function getAllProductIdBatches(int $size): \Generator
 	{
-		$last = 0;
+		$last = -2147483649;
 
 		do
 		{
 			$query = $this->db->getQuery(true)
-				->select($this->db->quoteName('id'))
-				->from($this->db->quoteName('#__radicalmart_products'))
+				->select('DISTINCT ' . $this->db->quoteName('item_id'))
+				->from($this->db->quoteName('#__radicalmart_categories_items'))
 				->where($this->db->quoteName('state') . ' = 1')
-				->where($this->db->quoteName('id') . ' > :last')
-				->order($this->db->quoteName('id') . ' ASC')
+				->where($this->db->quoteName('item_id') . ' > :last')
+				->order($this->db->quoteName('item_id') . ' ASC')
 				->bind(':last', $last, ParameterType::INTEGER);
 
 			$ids = array_map('intval', $this->db->setQuery($query, 0, $size)->loadColumn());
@@ -381,19 +390,14 @@ class Indexer
 		}
 
 		$query = $this->db->getQuery(true)
-			->select([
-				'p.' . $this->db->quoteName('id'),
-				'p.' . $this->db->quoteName('categories_all'),
-				'p.' . $this->db->quoteName('prices'),
-				'p.' . $this->db->quoteName('fields'),
-				'p.' . $this->db->quoteName('in_stock'),
-				'p.' . $this->db->quoteName('language'),
-			])
-			->from($this->db->quoteName('#__radicalmart_products', 'p'))
-			->join('INNER', $this->db->quoteName('#__radicalmart_categories', 'c') . ' ON c.id = p.category')
-			->where($this->db->quoteName('p.state') . ' = 1')
-			->where($this->db->quoteName('c.state') . ' = 1')
-			->whereIn($this->db->quoteName('p.id'), $productIds, ParameterType::INTEGER);
+			->select($this->db->quoteName(['ci.item_id', 'ci.category_id', 'ci.filter_categories',
+				'ci.filter_prices', 'ci.filter_fields', 'ci.in_stock', 'ci.language']))
+			->from($this->db->quoteName('#__radicalmart_categories_items', 'ci'))
+			->leftJoin($this->db->quoteName('#__radicalmart_products', 'p') . ' ON p.id = ci.item_id AND ci.item_id > 0')
+			->leftJoin($this->db->quoteName('#__radicalmart_metas', 'm') . ' ON m.id = -ci.item_id AND ci.item_id < 0')
+			->where('ci.state = 1')
+			->where('(p.id IS NOT NULL OR m.id IS NOT NULL)')
+			->whereIn($this->db->quoteName('ci.item_id'), $productIds, ParameterType::INTEGER);
 
 		return $this->db->setQuery($query)->loadObjectList() ?: [];
 	}
@@ -411,46 +415,9 @@ class Indexer
 	 */
 	private function appendProductIndexRows(object $product, array &$valueRows, array &$priceRows): void
 	{
-		$categories = array_values(array_unique(array_filter(array_map('intval', explode(',', (string) $product->categories_all)))));
-		if (count($categories) === 0)
-		{
-			return;
-		}
-		$indexCategories = array_values(array_unique(array_merge([0], $categories)));
-
-		$fields = (new Registry((string) $product->fields))->toArray();
-		$fields['com_radicalmart_state']    = 1;
-		$fields['com_radicalmart_in_stock'] = (int) $product->in_stock;
-
-		$filterPrices = [];
-		foreach ((new Registry((string) $product->prices))->toArray() as $currency => $price)
-		{
-			if (!is_array($price))
-			{
-				continue;
-			}
-
-			$final = (float) ($price['final'] ?? 0);
-			$base  = (float) ($price['base'] ?? $final);
-			$filterPrices[(string) $currency] = ['min' => $final, 'max' => $base];
-		}
-
-		foreach ($indexCategories as $categoryId)
-		{
-			$row = (object) [
-				'category_id'       => $categoryId,
-				'item_id'           => (int) $product->id,
-				'in_stock'          => (int) $product->in_stock,
-				'language'          => (string) $product->language,
-				'filter_categories' => implode(',', $categories),
-				'filter_prices'     => (new Registry($filterPrices))->toString(),
-				'filter_fields'     => (new Registry(['p' . (int) $product->id => $fields]))->toString(),
-			];
-
-			$this->appendCategoryValues($valueRows, $row);
-			$this->appendFieldValues($valueRows, $row);
-			$this->appendPriceValues($priceRows, $row);
-		}
+		$this->appendCategoryValues($valueRows, $product);
+		$this->appendFieldValues($valueRows, $product);
+		$this->appendPriceValues($priceRows, $product);
 	}
 
 	/**
@@ -465,13 +432,11 @@ class Indexer
 	 */
 	private function appendCategoryValues(array &$rows, object $row): void
 	{
-		foreach (array_filter(explode(',', (string) $row->filter_categories)) as $categoryId)
+
+		// RadicalMart uses the same membership list for categories, manufacturers and badges.
+		foreach ($this->normalizeIds(explode(',', (string) $row->filter_categories)) as $categoryId)
 		{
-			$value = (string) (int) $categoryId;
-			foreach (['categories', 'manufacturers', 'badges'] as $fieldName)
-			{
-				$rows[] = $this->buildValueRow($row, $fieldName, $value);
-			}
+			$rows[] = $this->buildValueRow($row, 'categories', (string) $categoryId);
 		}
 
 		$rows[] = $this->buildValueRow($row, 'in_stock', (string) (int) $row->in_stock);
@@ -490,10 +455,11 @@ class Indexer
 	private function appendFieldValues(array &$rows, object $row): void
 	{
 		$filterableAliases = $this->getFilterableFieldAliases();
+		$seen = [];
 
 		foreach ($this->decodeJsonObject((string) $row->filter_fields) as $productFields)
 		{
-			if (!is_array($productFields))
+			if (!is_array($productFields) || (int) ($productFields['com_radicalmart_state'] ?? 0) !== 1)
 			{
 				continue;
 			}
@@ -507,7 +473,11 @@ class Indexer
 
 				foreach ($this->normalizeValues($value) as $normalizedValue)
 				{
-					$rows[] = $this->buildValueRow($row, (string) $alias, $normalizedValue);
+					if (!isset($seen[$alias][$normalizedValue]))
+					{
+						$seen[$alias][$normalizedValue] = true;
+						$rows[] = $this->buildValueRow($row, (string) $alias, $normalizedValue);
+					}
 				}
 			}
 		}
@@ -527,27 +497,38 @@ class Indexer
 			return $this->filterableFieldAliases;
 		}
 
-		$query = $this->db->getQuery(true)
-			->select($this->db->quoteName(['alias', 'plugin', 'params']))
-			->from($this->db->quoteName('#__radicalmart_fields'))
-			->where($this->db->quoteName('state') . ' = 1')
-			->where($this->db->quoteName('area') . ' = ' . $this->db->quote('products'));
+		return $this->filterableFieldAliases = array_filter(
+			self::getFilterableFields($this->db),
+			static fn(object $field): bool => in_array($field->params->get('type'), ['list', 'checkboxes'], true)
+		);
+	}
 
-		$this->filterableFieldAliases = [];
-		foreach ($this->db->setQuery($query)->loadObjectList() as $field)
+	/**
+	 * Standard fields for which RadicalMart provides a native filter.
+	 * Only discrete fields are indexed. Numeric and range filters use the native catalog query.
+	 */
+	public static function getFilterableFields(DatabaseInterface $db): array
+	{
+		$query = $db->getQuery(true)
+			->select($db->quoteName(['alias', 'title', 'params']))
+			->from($db->quoteName('#__radicalmart_fields'))
+			->where($db->quoteName('state') . ' = 1')
+			->where($db->quoteName('area') . ' = ' . $db->quote('products'))
+			->where($db->quoteName('plugin') . ' = ' . $db->quote('standard'))
+			->order($db->quoteName('ordering'));
+
+		$fields = [];
+		foreach ($db->setQuery($query)->loadObjectList() as $field)
 		{
-			$params = new Registry((string) $field->params);
-			if ((string) $field->plugin !== 'standard'
-				|| (int) $params->get('display_filter', 0) !== 1
-				|| !in_array((string) $params->get('type'), ['list', 'checkboxes'], true))
+			$field->params = new Registry((string) $field->params);
+			if ((int) $field->params->get('display_filter', 0) === 1
+				&& in_array($field->params->get('type'), ['list', 'checkboxes', 'number', 'range'], true))
 			{
-				continue;
+				$fields[$field->alias] = $field;
 			}
-
-			$this->filterableFieldAliases[(string) $field->alias] = true;
 		}
 
-		return $this->filterableFieldAliases;
+		return $fields;
 	}
 
 	/**
@@ -569,12 +550,15 @@ class Indexer
 				continue;
 			}
 
+			$max = (float) $price['max'];
+			$min = (!empty($price['min']) && (float) $price['min'] > 0) ? (float) $price['min'] : $max;
+
 			$rows[] = [
 				(int) $row->category_id,
 				(int) $row->item_id,
 				(string) $currency,
-				!empty($price['min']) ? (float) $price['min'] : 0,
-				(float) $price['max'],
+				$min,
+				$max,
 				(string) $row->language,
 				(int) $row->in_stock,
 			];
@@ -693,7 +677,7 @@ class Indexer
 	}
 
 	/**
-	 * Normalizes a list of ids into a unique positive integer list.
+	 * Normalizes a list of ids into a unique nonzero integer list.
 	 *
 	 * @param   array  $ids  Raw ids.
 	 *

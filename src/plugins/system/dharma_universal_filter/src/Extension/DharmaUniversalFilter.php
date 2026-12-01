@@ -14,7 +14,8 @@ namespace Joomla\Plugin\System\DharmaUniversalFilter\Extension;
 \defined('_JEXEC') or die;
 
 use Dharma\UniversalFilter\Indexer;
-use Joomla\CMS\Event\Model\AfterSaveEvent;
+use Joomla\CMS\Log\Log;
+use Joomla\Component\RadicalMart\Administrator\Helper\PermissionsHelper;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Plugin\CMSPlugin;
 use Joomla\Database\DatabaseAwareTrait;
@@ -28,45 +29,233 @@ final class DharmaUniversalFilter extends CMSPlugin implements SubscriberInterfa
 
 	protected $autoloadLanguage = true;
 
-	private const COMMAND_BATCH_SIZE = 10;
-
 	private ?Indexer $indexer = null;
+	private array $dirtyIds = [];
+	private array $previousMetaIds = [];
+	private bool $rebuildPending = false;
+	private bool $shutdownRegistered = false;
 
 	public static function getSubscribedEvents(): array
 	{
 		return [
-			'onContentAfterSave'                    => 'onContentAfterSave',
-			'onRadicalMartGetAdministratorCommands' => 'onRadicalMartGetAdministratorCommands',
+			'onContentBeforeSave'    => 'rememberProductMeta',
+			'onContentAfterSave'     => 'afterSave',
+			'onContentBeforeDelete'  => 'rememberProductMeta',
+			'onContentAfterDelete'   => 'afterDelete',
+			'onContentChangeState'   => 'afterStateChange',
+			'onAfterRespond'         => 'flushIndex',
 		];
 	}
 
-	public function onContentAfterSave(AfterSaveEvent $event): void
+	public function rememberProductMeta(object $event): void
 	{
-		if ($event->getContext() !== 'com_radicalmart.product')
+		$context = $this->extractEventContext($event);
+		$id = $this->extractEventItemId($event);
+		if ($context === 'com_radicalmart.product' && $id > 0)
 		{
-			return;
+			$this->previousMetaIds[$id] = $this->getAffectedCards([$id]);
+		}
+	}
+
+	public function afterSave(object $event): void
+	{
+		$context = $this->extractEventContext($event);
+		$id = $this->extractEventItemId($event);
+		if ($context !== '')
+		{
+			$this->queueChange($context, $id > 0 ? [$id] : []);
+		}
+	}
+
+	public function afterDelete(object $event): void
+	{
+		$context = $this->extractEventContext($event);
+		$id = $this->extractEventItemId($event);
+		if ($context !== '')
+		{
+			$this->queueChange($context, $id > 0 ? [$id] : []);
+		}
+	}
+
+	public function afterStateChange(object $event): void
+	{
+		$context = $this->extractEventContext($event);
+		$pks = $this->extractEventPks($event);
+		if ($context !== '')
+		{
+			$this->queueChange($context, $pks);
+		}
+	}
+
+	// RadicalMart calls these methods directly through PluginsHelper.
+	public function onRadicalMartAfterSaveProduct(mixed $context = null, mixed $id = 0): void
+	{
+		$id = (int) $id;
+		if ($id > 0)
+		{
+			$this->queueChange('com_radicalmart.product', [$id]);
+		}
+	}
+
+	public function onRadicalMartBeforeUpdateProductPrices(mixed $context = null, mixed $product = null): void
+	{
+		$id = is_object($product) ? (int) ($product->id ?? 0) : (is_array($product) ? (int) ($product['id'] ?? 0) : 0);
+		if ($id > 0)
+		{
+			$this->queueChange('com_radicalmart.product', [$id]);
+		}
+	}
+
+	public function onRadicalMartBeforeUpdateProductStock(mixed $context = null, mixed $product = null): void
+	{
+		$id = is_object($product) ? (int) ($product->id ?? 0) : (is_array($product) ? (int) ($product['id'] ?? 0) : 0);
+		if ($id > 0)
+		{
+			$this->queueChange('com_radicalmart.product', [$id]);
+		}
+	}
+
+	public function onRadicalMartAfterUpdateProductStockAtomic(mixed $context = null, mixed $result = []): void
+	{
+		// This event does not carry the product ID.
+		$this->queueChange('com_radicalmart.category', []);
+	}
+
+	public function onRadicalMartBeforeUpdateCategoryPrices(mixed $context = null, mixed $category = null): void
+	{
+		$this->queueChange('com_radicalmart.category', []);
+	}
+
+	private function extractEventContext(object $event): string
+	{
+		if (method_exists($event, 'getContext'))
+		{
+			return (string) $event->getContext();
 		}
 
-		$item = $event->getItem();
-		$id   = (int) ($item->id ?? 0);
-		if ($id <= 0)
+		if (method_exists($event, 'getArgument'))
+		{
+			return (string) $event->getArgument('context', '');
+		}
+
+		return '';
+	}
+
+	private function extractEventItemId(object $event): int
+	{
+		$item = method_exists($event, 'getItem')
+			? $event->getItem()
+			: (method_exists($event, 'getArgument') ? $event->getArgument('subject') : null);
+
+		if (is_object($item))
+		{
+			return (int) ($item->id ?? 0);
+		}
+
+		if (is_array($item))
+		{
+			return (int) ($item['id'] ?? 0);
+		}
+
+		return 0;
+	}
+
+	private function extractEventPks(object $event): array
+	{
+		$pks = method_exists($event, 'getPks')
+			? $event->getPks()
+			: (method_exists($event, 'getArgument') ? $event->getArgument('pks', []) : []);
+
+		return is_array($pks) ? $pks : [];
+	}
+
+	private function queueChange(string $context, array $ids): void
+	{
+		try
+		{
+			switch ($context)
+			{
+				case 'com_radicalmart.product':
+					$this->dirtyIds = array_merge($this->dirtyIds, $this->getAffectedCards($ids));
+					foreach ($ids as $id)
+					{
+						$this->dirtyIds = array_merge($this->dirtyIds, $this->previousMetaIds[$id] ?? []);
+					}
+					break;
+				case 'com_radicalmart.meta':
+					$this->dirtyIds = array_merge($this->dirtyIds, array_map(static fn($id) => -abs((int) $id), $ids));
+					break;
+				case 'com_radicalmart.category':
+				case 'com_radicalmart.field':
+					$this->rebuildPending = true;
+					break;
+				default:
+					return;
+			}
+		}
+		catch (\Throwable $exception)
+		{
+			$this->rebuildPending = true;
+			$this->logIndexError($exception);
+		}
+
+		if (!$this->shutdownRegistered)
+		{
+			$this->shutdownRegistered = true;
+			// CLI and redirects can bypass onAfterRespond.
+			register_shutdown_function($this->flushIndex(...));
+		}
+	}
+
+	public function flushIndex(): void
+	{
+		$ids = $this->dirtyIds;
+		$rebuild = $this->rebuildPending;
+		$this->dirtyIds = [];
+		$this->previousMetaIds = [];
+		$this->rebuildPending = false;
+		if (!$rebuild && !$ids)
 		{
 			return;
 		}
 
 		try
 		{
-			$this->getIndexer()->reindexProduct($id);
+			$this->getIndexer()->refresh($rebuild ? null : $ids);
 		}
-		catch (\Throwable)
+		catch (\Throwable $exception)
 		{
-			// Product saving must not fail because an auxiliary filter index update failed.
+			$this->logIndexError($exception);
 		}
+	}
+
+	private function getAffectedCards(array $ids): array
+	{
+		$products = array_values(array_filter(array_map('intval', $ids), static fn(int $id) => $id > 0));
+		if (!$products)
+		{
+			return $ids;
+		}
+
+		$db = $this->getDatabase();
+		$query = $db->getQuery(true)
+			->select('DISTINCT ' . $db->quoteName('meta_variability'))
+			->from($db->quoteName('#__radicalmart_products'))
+			->where($db->quoteName('meta_variability') . ' > 0')
+			->whereIn($db->quoteName('id'), $products, ParameterType::INTEGER);
+
+		return array_merge($ids, array_map(static fn($id) => -(int) $id, $db->setQuery($query)->loadColumn()));
+	}
+
+	private function logIndexError(\Throwable $exception): void
+	{
+		Log::add($exception->getMessage(), Log::ERROR, 'dharma_universal_filter');
 	}
 
 	public function onRadicalMartGetAdministratorCommands(?string $context = null, ?array &$commands = []): void
 	{
-		if (!in_array($context, ['com_radicalmart.product', 'com_radicalmart.products', 'com_radicalmart.commands'], true))
+		if (!in_array($context, ['com_radicalmart.product', 'com_radicalmart.products', 'com_radicalmart.commands'], true)
+			|| !PermissionsHelper::canDo('core.edit', 'com_radicalmart'))
 		{
 			return;
 		}
@@ -81,6 +270,11 @@ final class DharmaUniversalFilter extends CMSPlugin implements SubscriberInterfa
 
 	public function commandReindex(string $task, Input $input, array $data = []): array|bool
 	{
+		if (!PermissionsHelper::canDo('core.edit', 'com_radicalmart'))
+		{
+			throw new \RuntimeException(Text::_('JERROR_ALERTNOAUTHOR'), 403);
+		}
+
 		if ($task === 'load')
 		{
 			$data['groups'] = [
@@ -103,50 +297,33 @@ final class DharmaUniversalFilter extends CMSPlugin implements SubscriberInterfa
 		}
 
 		$productIds = $this->getCommandProductIds($input);
+		$all = $input->getInt('all', 0) === 1 || $input->get('context') === 'com_radicalmart.commands';
+		foreach ($productIds as $id)
+		{
+			if (!PermissionsHelper::canDo('core.edit', 'com_radicalmart', $id > 0 ? 'products' : 'metas', abs($id)))
+			{
+				throw new \RuntimeException(Text::_('JERROR_ALERTNOAUTHOR'), 403);
+			}
+		}
 
 		if ($task === 'total')
 		{
-			$total = $this->getCommandProductsTotal($productIds);
-			if (count($productIds) === 0)
-			{
-				$this->getIndexer()->truncateIndexes();
-			}
-
-			$data['index_total']    = $total;
-			$data['index_last']     = 0;
-			$data['index_progress'] = 0;
-
-			$data['groups']['index']['tasks']['total']['render']   = $this->getProgressBar(1);
-			$data['groups']['index']['tasks']['reindex']['render'] = $this->getProgressBar(0, $total);
-			$data['action'] = $total > 0 ? 'next' : 'break';
+			$data['groups']['index']['tasks']['total']['render'] = $this->getProgressBar(1);
+			$data['groups']['index']['tasks']['reindex']['render'] = $this->getProgressBar();
+			$data['action'] = $all || $productIds ? 'next' : 'break';
 
 			return $data;
 		}
 
 		if ($task === 'reindex')
 		{
-			$last = (int) ($data['index_last'] ?? 0);
-			$pks  = $this->getNextIndexedProductIds($last, $productIds, self::COMMAND_BATCH_SIZE);
-			if (count($pks) === 0)
+			if ($all || $productIds)
 			{
-				$data['action'] = 'next';
-
-				return $data;
+				$this->getIndexer()->refresh($all ? null : $this->getAffectedCards($productIds));
 			}
 
-			$data['index_last'] = end($pks);
-			$data['index_progress'] = min(
-				(int) ($data['index_total'] ?? 0),
-				(int) ($data['index_progress'] ?? 0) + count($pks)
-			);
-
-			$this->getIndexer()->reindexProducts($pks, count($productIds) > 0);
-
-			$data['groups']['index']['tasks']['reindex']['render'] = $this->getProgressBar(
-				$data['index_progress'],
-				(int) ($data['index_total'] ?? 1)
-			);
-			$data['action'] = $data['index_progress'] >= (int) ($data['index_total'] ?? 0) ? 'next' : 'repeat';
+			$data['groups']['index']['tasks']['reindex']['render'] = $this->getProgressBar(1);
+			$data['action'] = 'next';
 
 			return $data;
 		}
@@ -207,40 +384,4 @@ final class DharmaUniversalFilter extends CMSPlugin implements SubscriberInterfa
 		return array_values(array_unique(array_filter(array_map('intval', $ids))));
 	}
 
-	private function getCommandProductsTotal(array $productIds = []): int
-	{
-		$this->getIndexer()->ensureTables();
-
-		$db = $this->getDatabase();
-		$query = $db->getQuery(true)
-			->select('COUNT(*)')
-			->from($db->quoteName('#__radicalmart_products'))
-			->where($db->quoteName('state') . ' = 1');
-
-		if (count($productIds) > 0)
-		{
-			$query->whereIn($db->quoteName('id'), $productIds, ParameterType::INTEGER);
-		}
-
-		return (int) $db->setQuery($query)->loadResult();
-	}
-
-	private function getNextIndexedProductIds(int $last, array $productIds = [], int $limit = self::COMMAND_BATCH_SIZE): array
-	{
-		$db = $this->getDatabase();
-		$query = $db->getQuery(true)
-			->select($db->quoteName('id'))
-			->from($db->quoteName('#__radicalmart_products'))
-			->where($db->quoteName('state') . ' = 1')
-			->where($db->quoteName('id') . ' > :last')
-			->order($db->quoteName('id'))
-			->bind(':last', $last, ParameterType::INTEGER);
-
-		if (count($productIds) > 0)
-		{
-			$query->whereIn($db->quoteName('id'), $productIds, ParameterType::INTEGER);
-		}
-
-		return array_map('intval', $db->setQuery($query, 0, max(1, $limit))->loadColumn());
-	}
 }

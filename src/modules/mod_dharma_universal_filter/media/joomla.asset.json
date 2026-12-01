@@ -8,7 +8,7 @@
 		{
 			"name": "mod_dharma_universal_filter.ajax",
 			"type": "script",
-			"uri": "mod_dharma_universal_filter/js/ajax.min.js",
+			"uri": "mod_dharma_universal_filter/ajax.min.js",
 			"dependencies": [
 				"core"
 			],
@@ -21,7 +21,7 @@
 		{
 			"name": "mod_dharma_universal_filter.filter",
 			"type": "style",
-			"uri": "mod_dharma_universal_filter/css/filter.css",
+			"uri": "mod_dharma_universal_filter/filter.css",
 			"version": "auto"
 		}
 	]

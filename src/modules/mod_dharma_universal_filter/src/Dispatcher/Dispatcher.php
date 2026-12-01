@@ -50,10 +50,6 @@ class Dispatcher extends AbstractModuleDispatcher implements HelperFactoryAwareI
 
 		// Load language
 		$app->getLanguage()->load('com_radicalmart');
-		if (isset(Factory::$language))
-		{
-			Factory::getLanguage()->load('com_radicalmart');
-		}
 
 		// Load assets
 		$assets = $app->getDocument()->getWebAssetManager();
@@ -74,40 +70,26 @@ class Dispatcher extends AbstractModuleDispatcher implements HelperFactoryAwareI
 			);
 		}
 
-		if ((int) $data['params']->get('ajax', 0) === 1)
+		if ($assets->assetExists('script', 'mod_dharma_universal_filter.ajax'))
 		{
-			if ($assets->assetExists('script', 'mod_dharma_universal_filter.ajax'))
-			{
-				$assets->useScript('mod_dharma_universal_filter.ajax');
-			}
-			else
-			{
-				$assets->registerAndUseScript(
-					'mod_dharma_universal_filter.ajax',
-					'media/mod_dharma_universal_filter/js/ajax.min.js',
-					['version' => 'auto'],
-					['defer' => true, 'type' => 'module'],
-					['core']
-				);
-			}
+			$assets->useScript('mod_dharma_universal_filter.ajax');
+		}
+		else
+		{
+			$assets->registerAndUseScript(
+				'mod_dharma_universal_filter.ajax',
+				'media/mod_dharma_universal_filter/js/ajax.min.js',
+				['version' => 'auto'],
+				['defer' => true, 'type' => 'module'],
+				['core']
+			);
 		}
 
-		if (!$data['form'])
-		{
-			return $data;
-		}
+		$assets->useScript('bootstrap.collapse');
 
-		// Set on change attribute
-		if ((int) $data['params']->get('ajax', 0) === 1 && (int) $data['params']->get('ajax_auto_submit', 0))
+		if ($data['params']->get('offcanvas_mode', 'mobile') !== 'never')
 		{
-			foreach ($data['form']->getFieldsets() as $key => $fieldset)
-			{
-				foreach ($data['form']->getFieldset($key) as $field)
-				{
-					$data['form']->setFieldAttribute($field->fieldname, 'onchange',
-						'window.DharmaUniversalFilter?.ajaxSubmit(event);', $field->group);
-				}
-			}
+			$assets->useScript('bootstrap.offcanvas');
 		}
 
 		return $data;
